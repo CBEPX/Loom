@@ -71,7 +71,7 @@ extension Codegen {
 
     private mutating func needsCheck(_ body: [ViewAST], _ branch: ViewBranch, _ scope: Scope) -> Bool {
         guard let parameters = branchParameters[branch] else { return true }
-        var isNeeded = scope.slotsInScope?.hasUnexpandedSlot(in: body) == true
+        var isNeeded = scope.slotsInScope?.hasUnexpandedSlot(in: body, work) == true
         var budget = Self.argumentWalkLimit
         for name in parameters {
             if let (argument, origin) = scope.lookupParam(name), readsUncheckedName(argument, origin, &budget) { isNeeded = true }
