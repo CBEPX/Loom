@@ -1066,7 +1066,7 @@ public enum ChartMath {
     }
 }
 
-private enum ChartFormatters {
+enum ChartFormatters {
     enum DateKind {
         case monthDay
         case time
@@ -1090,9 +1090,10 @@ private enum ChartFormatters {
         return calendar
     }
 
-    private static func makeDateFormatter(format: String = "", style: DateFormatter.Style? = nil) -> DateFormatter {
+    static func makeDateFormatter(format: String = "", style: DateFormatter.Style? = nil, locale: Locale = SystemLocale.dates) -> DateFormatter {
         let zone = LoomLocaleFormatters.formatterZone(.current, at: Date())
         let formatter = DateFormatter()
+        formatter.locale = locale
         formatter.calendar = dateCalendar(in: zone)
         formatter.dateFormat = format
         formatter.timeZone = zone
@@ -1105,8 +1106,8 @@ private enum ChartFormatters {
     private static let mediumDateFormatter = makeDateFormatter(style: .medium)
     private static let fullDateFormatter = makeDateFormatter(style: .full)
 
-    static func withTickFormatter<T>(isTON: Bool, fractionDigits: Int, _ body: (NumberFormatter) -> T) -> T {
-        let key = TickKey(localeIdentifier: Locale.current.identifier, isTON: isTON, fractionDigits: fractionDigits)
+    static func withTickFormatter<T>(isTON: Bool, fractionDigits: Int, locale: Locale = SystemLocale.numbers, _ body: (NumberFormatter) -> T) -> T {
+        let key = TickKey(localeIdentifier: locale.identifier, isTON: isTON, fractionDigits: fractionDigits)
         lock.lock()
         defer { lock.unlock() }
         let formatter: NumberFormatter
@@ -1115,6 +1116,7 @@ private enum ChartFormatters {
         } else {
             if tickCache.count >= limit { tickCache.removeAll(keepingCapacity: true) }
             let created = NumberFormatter()
+            created.locale = locale
             created.numberStyle = .decimal
             created.usesGroupingSeparator = !isTON
             created.groupingSeparator = " "
