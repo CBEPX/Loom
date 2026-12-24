@@ -42,6 +42,8 @@ final class SceneNodeUpdateTests: XCTestCase {
         }
     }
 
+    private static let shapes = [Primitives.box(), Primitives.sphere(), Primitives.plane()]
+
     private static let source = """
     state items = []
     state lift = 0
@@ -86,11 +88,15 @@ final class SceneNodeUpdateTests: XCTestCase {
             XCTAssertEqual(node.hasBounds, shown, about)
             XCTAssertTrue(node.mesh === other.mesh, about)
             XCTAssertTrue(node.world == other.world && node.world == world, about)
-            guard shown, let mesh = node.mesh else { continue }
+            let shape = Self.shapes[item.shape]
+            XCTAssertEqual(node.mesh?.triangles, shape.triangles, about)
+            XCTAssertEqual(node.mesh?.lo, shape.lo, about)
+            XCTAssertEqual(node.mesh?.hi, shape.hi, about)
+            guard shown else { continue }
             XCTAssertEqual(node.lo, other.lo, about)
             XCTAssertEqual(node.hi, other.hi, about)
             for corner in 0..<8 {
-                let point = F3(corner & 1 == 0 ? mesh.lo.x : mesh.hi.x, corner & 2 == 0 ? mesh.lo.y : mesh.hi.y, corner & 4 == 0 ? mesh.lo.z : mesh.hi.z)
+                let point = F3(corner & 1 == 0 ? shape.lo.x : shape.hi.x, corner & 2 == 0 ? shape.lo.y : shape.hi.y, corner & 4 == 0 ? shape.lo.z : shape.hi.z)
                 let at = world * F4(point * half(item.size), 1)
                 for axis in 0..<3 {
                     XCTAssertGreaterThanOrEqual(at[axis], node.lo[axis] - 1e-3, about)
@@ -131,5 +137,18 @@ final class SceneNodeUpdateTests: XCTestCase {
                 try check(items, lift: lift, on: live, against: try stage(items, lift: lift), step: step)
             }
         }
+    }
+
+    func testAnUpdatedMeshTakesTheNewBounds() {
+        let entry = MeshEntry(lo: F3(-1, -2, -3), hi: F3(4, 5, 6), triangles: 7)
+        XCTAssertEqual(entry.lo, F3(-1, -2, -3))
+        XCTAssertEqual(entry.hi, F3(4, 5, 6))
+        var data = Primitives.box()
+        data.lo = F3(-7, -8, -9)
+        data.hi = F3(10, 11, 12)
+        entry.update(data)
+        XCTAssertEqual(entry.lo, data.lo)
+        XCTAssertEqual(entry.hi, data.hi)
+        XCTAssertEqual(entry.triangles, data.triangles)
     }
 }
