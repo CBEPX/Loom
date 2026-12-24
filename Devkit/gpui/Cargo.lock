@@ -3222,6 +3222,7 @@ dependencies = [
  "icu_properties",
  "icu_segmenter",
  "image",
+ "jiff",
  "linuxvideo",
  "log",
  "loom_media",
@@ -3265,6 +3266,7 @@ dependencies = [
  "safer-ffi",
  "tempfile",
  "tlottie",
+ "zune-jpeg",
 ]
 
 [[package]]
