@@ -9,13 +9,15 @@ use crate::desktop::{
     passes,
     shade::{Content, Kind, Shade},
     shader,
+    shader_code::in_parts,
     text::{self, Mark, finite},
-    turn::{MAX_CLIPS, Turned},
+    turn::{MAX_CLIPS, Place, Turned},
     window::loom_host_redraw,
 };
 use gpui::{BgraImage, Bounds, Corners, DevicePixels, EffectContents, EffectFormat, EffectImage, EffectTexture, Hsla, ImageFrame, Pixels, RenderGlyphParams, RenderImage, Rgba, point, px, rgba};
 use safer_ffi::prelude::*;
 use std::{
+    array::from_fn,
     collections::{HashMap, hash_map::Entry},
     hash::{DefaultHasher, Hash, Hasher},
     rc::Rc,
@@ -23,7 +25,7 @@ use std::{
     time::Duration,
 };
 use tiny_skia::{
-    Color, FillRule, FilterQuality, GradientStop, IntSize, LineCap, LineJoin, LinearGradient, Mask, Paint, PathBuilder, Pattern, Pixmap, PixmapRef, Point, Rect, Shader, SpreadMode,
+    Color, FillRule, FilterQuality, GradientStop, IntSize, LineCap, LineJoin, LinearGradient, Mask, Paint, PathBuilder, Pattern, Pixmap, PixmapPaint, PixmapRef, Point, Rect, Shader, SpreadMode,
     Stroke, StrokeDash, Transform,
 };
 
@@ -33,8 +35,10 @@ const BLURRED: usize = 2;
 const MAX_SIDE: f32 = 1024.;
 const MIN_SIGMA: f32 = 0.25;
 const MAX_PARTS: usize = 4096;
+const TAPS: [[f32; 2]; 4] = [[0.125, 0.375], [-0.125, -0.375], [0.375, -0.125], [-0.375, 0.125]];
 const MAX_TURNED_SIDE: f32 = 4096.;
 const MAX_TURNED_AREA: f32 = 8_388_608.;
+const PARALLEL_AREA: u32 = 65_536;
 const BOUNDLESS: f32 = 65_536.;
 const FAR: f32 = 1e5;
 const STILL_AREA: f32 = 4. * MAX_SIDE * MAX_SIDE;
@@ -120,6 +124,7 @@ pub(super) struct Layers {
     sources: Sources,
     glyphs: Glyphs,
     clips: Vec<(Bounds<Pixels>, [f32; 4])>,
+    depth: Option<[f32; 3]>,
     passes: Vec<f32>,
     fill_pixels: usize,
     flat_pixels: usize,
@@ -484,9 +489,9 @@ impl Group {
                     place(bounds, key);
                 }
                 Part::Turned(turned) => {
-                    let (address, t) = (Rc::as_ptr(&turned.picture) as usize as u64, turned.place);
+                    let address = Rc::as_ptr(&turned.picture) as usize as u64;
                     key.extend([7, address as u32, (address >> 32) as u32]);
-                    key.extend([t.sx, t.kx, t.ky, t.sy, t.tx - left, t.ty - top].map(f32::to_bits));
+                    key.extend(turned.place.moved(-left, -top).bits());
                     key.extend([turned.opacity.to_bits(), turned.clips.len() as u32]);
                     for (clip, radii) in &turned.clips {
                         place(clip, key);
@@ -592,9 +597,6 @@ impl Group {
                 }
                 Part::Turned(turned) => {
                     let (EffectContents::Pixels(pixels), [width, height]) = (&turned.picture.contents, turned.picture.texture.size) else { return None };
-                    let shader = Pattern::new(PixmapRef::from_bytes(pixels, width, height)?, SpreadMode::Pad, FilterQuality::Bilinear, turned.opacity, turned.place);
-                    let paint = Paint { shader, anti_alias: true, ..Paint::default() };
-                    let path = PathBuilder::from_rect(Rect::from_xywh(0., 0., width as f32, height as f32)?).transform(turned.place)?;
                     let mut rounds: Option<Mask> = None;
                     for (clip, radii) in &turned.clips {
                         let mut path = PathBuilder::new();
@@ -608,7 +610,17 @@ impl Group {
                             rounds.insert(Mask::new(size[0], size[1])?).fill_path(&path, FillRule::Winding, true, view);
                         }
                     }
-                    map.fill_path(&path, &paint, FillRule::Winding, view, rounds.as_ref().or(mask));
+                    let source = PixmapRef::from_bytes(pixels, width, height)?;
+                    if turned.place.is_flat() {
+                        let shader = Pattern::new(source, SpreadMode::Pad, FilterQuality::Bilinear, turned.opacity, turned.place.flat);
+                        let paint = Paint { shader, anti_alias: true, ..Paint::default() };
+                        let path = PathBuilder::from_rect(Rect::from_xywh(0., 0., width as f32, height as f32)?).transform(turned.place.flat)?;
+                        map.fill_path(&path, &paint, FillRule::Winding, view, rounds.as_ref().or(mask));
+                    } else {
+                        let Some((sheet, [x, y])) = projected(&turned.place, source, &turned.bounds().intersect(&self.bounds).intersect(clip), [left, top], resolution, size) else { continue };
+                        let paint = PixmapPaint { opacity: turned.opacity, ..PixmapPaint::default() };
+                        map.draw_pixmap(x, y, sheet.as_ref(), &paint, Transform::identity(), rounds.as_ref().or(mask));
+                    }
                 }
                 Part::Glyph { origin, params, color } => {
                     let params = RenderGlyphParams { scale_factor: resolution, ..params.clone() };
@@ -1213,6 +1225,60 @@ fn paint_layer(s: &mut super::Stage, start: usize, mut effect: Effect<'_>) -> bo
     true
 }
 
+fn spread(texel: [u8; 4]) -> u64 {
+    let wide = u64::from(u32::from_le_bytes(texel));
+    let wide = (wide | wide << 16) & 0x0000_ffff_0000_ffff;
+    (wide | wide << 8) & 0x00ff_00ff_00ff_00ff
+}
+
+fn projected(place: &Place, picture: PixmapRef, area: &Bounds<Pixels>, [left, top]: [f32; 2], resolution: f32, size: [u32; 2]) -> Option<(Pixmap, [i32; 2])> {
+    let back = place.back(resolution, [1.; 2])?;
+    let [l, t, r, b] = edges(area);
+    let span = |low: f32, high: f32, start: f32, side: u32| {
+        let cell = |v: f32| ((v - start) * resolution).clamp(0., side as f32);
+        let first = cell(low).floor() as u32;
+        (first, cell(high).ceil() as u32 - first)
+    };
+    let ((x0, width), (y0, height)) = (span(l, r, left, size[0]), span(t, b, top, size[1]));
+    let mut sheet = Pixmap::new(width, height)?;
+    let (columns, rows) = (picture.width() as usize, picture.height() as usize);
+    let texels = picture.data().as_chunks::<4>().0;
+    let far = [columns, rows].map(|side| side as f32 * 256.);
+    let taps = back.map(|[a, b, _]| TAPS.map(|[dx, dy]| a * dx + b * dy));
+    in_parts(sheet.data_mut().as_chunks_mut().0, width as usize, width * height >= PARALLEL_AREA, |first, part| {
+        for (y, line) in part.chunks_exact_mut(width as usize).enumerate() {
+            let y = top * resolution + (y0 as usize + first + y) as f32 + 0.5;
+            for (x, pixel) in line.iter_mut().enumerate() {
+                let x = left * resolution + (x0 + x as u32) as f32 + 0.5;
+                let [across, down, depth]: [[f32; 4]; 3] = from_fn(|i| {
+                    let middle = back[i][0] * x + back[i][1] * y + back[i][2];
+                    taps[i].map(|tap| middle + tap)
+                });
+                let (us, vs): ([f32; 4], [f32; 4]) = (from_fn(|i| across[i] / depth[i] * 256.), from_fn(|i| down[i] / depth[i] * 256.));
+                let shown: [bool; 4] = from_fn(|i| (depth[i] > 0.) & (us[i] >= 0.) & (us[i] <= far[0]) & (vs[i] >= 0.) & (vs[i] <= far[1]));
+                if shown == [false; 4] {
+                    continue;
+                }
+                let (us, vs): ([u32; 4], [u32; 4]) = (us.map(|u| (u as u32).saturating_add(128)), vs.map(|v| (v as u32).saturating_add(128)));
+                let mut sum = 0x0080_0080_0080_0080;
+                for i in (0..4).filter(|i| shown[*i]) {
+                    let (right, below) = ((us[i] >> 8) as usize, (vs[i] >> 8) as usize);
+                    let (above, below) = (&texels[below.saturating_sub(1) * columns..][..columns], &texels[below.min(rows - 1) * columns..][..columns]);
+                    let (left, right) = (right.saturating_sub(1), right.min(columns - 1));
+                    let (fx, fy) = (us[i] & 255, vs[i] & 255);
+                    let both = (fx * fy + 128) >> 8;
+                    let [fx, fy, both] = [fx, fy, both].map(u64::from);
+                    let tap = spread(above[left]) * (256 + both - fx - fy) + spread(above[right]) * (fx - both) + spread(below[left]) * (fy - both) + spread(below[right]) * both;
+                    sum += (tap >> 2) & 0x3fff_3fff_3fff_3fff;
+                }
+                let bytes = sum.to_le_bytes();
+                *pixel = [bytes[1], bytes[3], bytes[5], bytes[7]];
+            }
+        }
+    });
+    Some((sheet, [x0 as i32, y0 as i32]))
+}
+
 fn boundless() -> Bounds<Pixels> {
     rect(-BOUNDLESS, -BOUNDLESS, 2. * BOUNDLESS, 2. * BOUNDLESS)
 }
@@ -1305,13 +1371,13 @@ pub fn loom_shade_end(dx: f32, dy: f32, sigma: f32, color: u32) -> bool {
     })
 }
 
-fn turn_layer(s: &mut super::Stage, start: usize, t: Transform, clips: Vec<flat::RoundedArea>, opacity: f32) -> bool {
+fn turn_layer(s: &mut super::Stage, start: usize, turn: Place, clips: Vec<flat::RoundedArea>, opacity: f32) -> bool {
     let Some(mut group) = Group::gather(&s.frame.items[start..], start, &s.frame.stops, &s.layers.drawn) else { return false };
-    if group.draws_exactly(t, &s.conics, &s.layers) {
+    if turn.is_flat() && group.draws_exactly(turn.flat, &s.conics, &s.layers) {
         return false;
     }
     if !loom_glass_supported() {
-        return flat::flatten(s, start, Some(t), &clips, opacity);
+        return flat::flatten(s, start, Some(turn), &clips, opacity);
     }
     let scale = s.scale;
     let fits = |b: &Bounds<Pixels>| {
@@ -1319,7 +1385,7 @@ fn turn_layer(s: &mut super::Stage, start: usize, t: Transform, clips: Vec<flat:
         w.max(h) <= MAX_TURNED_SIDE && w * h <= MAX_TURNED_AREA
     };
     if !fits(&group.bounds) {
-        let Some(seen) = s.clips.last().and_then(|clip| seen(t, clip)) else { return false };
+        let Some(seen) = s.clips.last().filter(|_| turn.is_flat()).and_then(|clip| seen(turn.flat, clip)) else { return false };
         group.bounds = group.bounds.intersect(&seen);
         if group.bounds.is_empty() || !fits(&group.bounds) {
             return false;
@@ -1349,8 +1415,8 @@ fn turn_layer(s: &mut super::Stage, start: usize, t: Transform, clips: Vec<flat:
     };
     s.layers.put_scratch_key(key);
     s.frame.items.truncate(start);
-    let place = t.pre_translate(left, top).pre_scale(1. / scale, 1. / scale);
-    let turned = Turned { place, picture, clips, opacity };
+    let clip = s.clips.last().copied().unwrap_or_else(boundless);
+    let turned = Turned::new(turn.on_grid(left, top, scale), picture, clips, opacity, clip);
     s.push(Some(turned.bounds()), Shape::Turned(Rc::new(turned)));
     true
 }
@@ -1368,16 +1434,22 @@ pub fn loom_turn_clip(x: f32, y: f32, w: f32, h: f32, a: f32, b: f32, c: f32, d:
 }
 
 #[ffi_export]
+pub fn loom_turn_depth(p: f32, q: f32, r: f32) {
+    stage(|s| s.layers.depth = Some([p, q, r]));
+}
+
+#[ffi_export]
 pub fn loom_turn_end(a: f32, b: f32, c: f32, d: f32, tx: f32, ty: f32, opacity: f32) -> bool {
     stage(|s| {
+        let depth = s.layers.depth.take().unwrap_or([0., 0., 1.]);
         if !matches!(s.layers.open.last(), Some(Capture { outer: Some(_), .. })) {
             return false;
         }
         let Some(Capture { start, outer: Some(outer) }) = s.layers.open.pop() else { return false };
         s.clips = outer;
-        let t = Transform::from_row(a, b, c, d, tx, ty);
+        let turn = Place { flat: Transform::from_row(a, b, c, d, tx, ty), depth };
         let clips = std::mem::take(&mut s.layers.clips);
-        let done = start >= s.frame.items.len() || t.is_finite() && opacity > 0. && opacity <= 1. && clips.len() <= MAX_CLIPS && turn_layer(s, start, t, clips, opacity);
+        let done = start >= s.frame.items.len() || turn.is_finite() && opacity > 0. && opacity <= 1. && clips.len() <= MAX_CLIPS && turn_layer(s, start, turn, clips, opacity);
         s.frame.items.truncate(if done { s.frame.items.len() } else { start });
         s.layers.forget(start);
         done
@@ -2309,7 +2381,7 @@ mod tests {
         assert!(loom_turn_end(-1., 0., 0., 1., 200., 0., 1.));
         let outer = turned().pop().unwrap();
         assert_eq!(turned().len(), 1);
-        let [left, top] = [outer.place.tx, outer.place.ty];
+        let [left, top] = [outer.place.flat.tx, outer.place.flat.ty];
         let pixel = |x: f32, y: f32| texel(&outer, (left - x) as u32, (y - top) as u32);
         assert_eq!((pixel(20., 20.), pixel(120., 120.), pixel(60., 60.)), ([255, 0, 0, 255], [200, 0, 0, 255], [0; 4]));
         reset();

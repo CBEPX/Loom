@@ -5,6 +5,7 @@ import LoomGeometry
 final class PointerTilts {
     struct Tilt {
         var matrix: Affine?
+        var whole: Homography?
         var color: Ink?
         var visible: Bool
         var moving: Bool
@@ -78,6 +79,7 @@ final class PointerTilts {
         let state = binding.state, spec = binding.spec, anchor = e.style.transformAnchor
         let pose = state.compose(spec: spec, size: e.frame.size, backingScale: CGFloat(scale))
         return Tilt(matrix: pose.transform.map { Self.flat($0, size: e.frame.size, anchor: anchor, turns: spec.rotate != 0) },
+                    whole: pose.transform.flatMap { Homography(tilted: $0)?.around(Double(e.frame.width * anchor.x), Double(e.frame.height * anchor.y)) },
                     color: state.colorIndex(spec: spec, count: binding.colors.count).map { binding.colors[$0] },
                     visible: pose.shiftVisible || !spec.hidesWithoutShift, moving: state.moving)
     }

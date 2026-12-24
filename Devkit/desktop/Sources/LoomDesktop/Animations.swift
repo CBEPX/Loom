@@ -100,8 +100,7 @@ struct Turn: Blended {
     func pose(_ frame: CGRect) -> Affine {
         let place = Affine.translation(Double(frame.minX), Double(frame.minY))
         guard matrix != nil || sx != 1 || sy != 1 || angle != 0 || x != 0 || y != 0 || !spin.isZero else { return place }
-        let width = max(0, frame.width - inset.horizontal), height = max(0, frame.height - inset.vertical)
-        let w = Double(inset.leading + width * anchor.x), h = Double(inset.top + height * anchor.y)
+        let (width, height, w, h) = middle(frame)
         var pose = Affine.translation(-w, -h)
         if let matrix {
             pose = pose.then(matrix.flat(spin, size: CGSize(width: width, height: height), anchor: anchor))
@@ -109,6 +108,20 @@ struct Turn: Blended {
             pose = pose.then(Affine(flat: spin.transform.flattened(around: CGPoint(x: width * (0.5 - anchor.x), y: height * (0.5 - anchor.y)))))
         }
         return pose.then(.rotation(angle * .pi / 180)).then(.scale(sx, sy)).then(.translation(w + x, h + y)).then(place)
+    }
+
+    var isDeep: Bool { matrix != nil || !spin.isZero }
+
+    func whole(_ frame: CGRect) -> Homography? {
+        guard isDeep, let tilted = Homography(tilted: matrix?.turned(by: spin) ?? spin.transform) else { return nil }
+        let (_, _, w, h) = middle(frame)
+        let rest = Affine.rotation(angle * .pi / 180).then(.scale(sx, sy)).then(.translation(w + x + Double(frame.minX), h + y + Double(frame.minY)))
+        return Homography(.translation(-w, -h)).then(tilted).then(Homography(rest))
+    }
+
+    private func middle(_ frame: CGRect) -> (width: CGFloat, height: CGFloat, x: Double, y: Double) {
+        let width = max(0, frame.width - inset.horizontal), height = max(0, frame.height - inset.vertical)
+        return (width, height, Double(inset.leading + width * anchor.x), Double(inset.top + height * anchor.y))
     }
 }
 
@@ -253,6 +266,7 @@ final class Moving {
         return out
     }
 
+    @inline(__always)
     subscript<Value>(dynamicMember path: KeyPath<Shown, Value>) -> Value { look.shown[keyPath: path] }
 }
 

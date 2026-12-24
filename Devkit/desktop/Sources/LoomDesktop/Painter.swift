@@ -504,6 +504,7 @@ final class Painter {
     }
 
     private var bendCapture = BendCapture.idle
+    private var needsWindow = false
     private var blurDepth = 0
     private var maskOwner: Element?
     private var isCopying = false
@@ -572,10 +573,15 @@ final class Painter {
             again(1.0 / 60)
         }
         guard c.alpha > 0.001 || cardPose != nil else { return }
+        var bend: Homography?
         if turned != nil || shown != nil || swipe != nil || tab != nil || pin != nil || look.moves(e) {
-            let own = turned ?? pose(e, shown?.turn, frame)
+            let posture = shown?.turn, own = turned ?? pose(e, posture, frame)
             c.t = (tab.map { own.then($0.pose.affine(e, frame)) } ?? own).then(.translation(0, Double(pin?.shift ?? 0))).then(canvas.t)
-            if shown?.turn.matrix != nil || look.hasMatrix, own.inverse == nil { return }
+            if side != nil || posture?.isDeep ?? (look.hasMatrix || e.style.rotation3D != .null), bodies?.placement(of: e) == nil {
+                let rest = (tab?.pose.affine(e, frame) ?? .scale(1, 1)).then(.translation(0, Double(pin?.shift ?? 0))).then(canvas.t)
+                bend = .bend(own, side.map { $0.face.whole(frame) } ?? (posture ?? Turn(e)).whole(frame), before: rest)
+            }
+            if posture?.matrix != nil || look.hasMatrix, own.inverse == nil { return }
         } else {
             c.t = canvas.t.moved(frame.origin.x.native, frame.origin.y.native)
         }
@@ -591,27 +597,34 @@ final class Painter {
             c.t = Self.scaled(press.scale, e, frame).then(c.t)
             if press.isMoving { again(1.0 / 60) }
         }
-        if let matrix = tilt?.matrix { c.t = matrix.then(c.t) }
+        if let tilt, let matrix = tilt.matrix {
+            bend = .bend(matrix, tilt.whole, before: c.t, bend)
+            c.t = matrix.then(c.t)
+        }
         let resting = c.place
         if !swells.isEmpty, let press = pressState(e) { c.t = Self.swell(press.scale, frame.size).then(c.t) }
         let bounds = CGRect(origin: .zero, size: frame.size)
         let area = c.t.area(bounds)
         let blur = shown?.blur ?? look.blur
-        if (look.clips || leaf) && look.path == nil && !area.touches(visible, within: 60 + 3 * blur * c.t.magnitude) {
+        if (look.clips || leaf) && look.path == nil && !area.touches(visible, within: 60 + 3 * blur * c.t.magnitude) && (bend == nil || !c.reaches(visible.wider(60 + 3 * blur * c.t.magnitude), bounds, bend)) {
             culled = true
             return spoil()
         }
         let wasGuarded = isGuarded
         isGuarded = wasGuarded || look.guarded
         defer { isGuarded = wasGuarded }
-        if isGuarded, !showsGuarded { showsGuarded = area.touches(visible) }
         if let children = look.children {
             children.follow(e, turn: turn, at: time)
             if children.swap != nil { again(1.0 / 60) }
-            if let card = children.swap?.card(at: time) { c.t = Turn(card).pose(bounds).then(c.t) }
+            if let card = children.swap?.card(at: time) {
+                let turn = Turn(card), pose = turn.pose(bounds)
+                bend = .bend(pose, turn.whole(bounds), before: c.t, bend)
+                c.t = pose.then(c.t)
+            }
         }
+        if isGuarded, !showsGuarded { showsGuarded = c.t.area(bounds).touches(visible) || c.reaches(visible, bounds, bend) }
         let radii = e.kind == .circle ? look.radii(e, frame.size) : shown?.radii.clamped(frame.size) ?? look.radii(e, frame.size)
-        if let color = tilt?.color { c.fill(bounds, radii, color) }
+        if bend == nil, let color = tilt?.color { c.fill(bounds, radii, color) }
         let blurs = blur > 0 && !blursItself(e)
         if blurs {
             if bendCapture != .idle, area.touches(visible, within: 3 * blur * c.t.magnitude) {
@@ -628,6 +641,19 @@ final class Painter {
             }
         }
         let (seen, scrolled) = (showsGuarded, strips.count)
+        if let bend {
+            let outer = needsWindow, reads = !c.isFlat && c.t.isStraight
+            needsWindow = false
+            let tilted = c.tilted(visible, bounds, bend) { canvas, visible in
+                if let color = tilt?.color { canvas.fill(bounds, radii, color) }
+                compose(e, look, shown, canvas, bounds, radii, resting: resting, visible)
+                return !(reads && needsWindow)
+            }
+            needsWindow = outer || needsWindow
+            if tilted { return }
+            rewind(seen, scrolled)
+            if let color = tilt?.color { c.fill(bounds, radii, color) }
+        }
         if !c.t.isEven, look.blend == nil || !c.t.isStraight {
             if c.turned(visible, { compose(e, look, shown, $0, bounds, radii, resting: resting, $1) }) { return }
             rewind(seen, scrolled)
@@ -750,6 +776,7 @@ final class Painter {
         var plainBorder: (width: Double, ink: Ink)?
         var surface = c
         surface.blend = !c.isFlat && c.mixing !== e ? look.blend : nil
+        if c.isFlat, look.blend != nil { needsWindow = true }
         switch look.surface {
         case _ where shown != nil || look.hasStateColor && (pressLook === e || hoverColored === e): finishSurface = box(e, look, surface, bounds, radii, shown, resting: resting, in: visible, blurred: &blurred)
         case .none: break
@@ -1090,7 +1117,10 @@ final class Painter {
             if let ink, stencil == nil { c.fill(bounds, radii, ink) }
             BakedGlass(backdrop, palette, corner: Double(s.cornerRadius), size: bounds.size).paint(c, bounds)
         } else if s.backdrop != .null, isFlat {
-            blurred = Backdrop(s.backdrop, palette).map { c.backdrop($0, bounds, radii) } ?? false
+            blurred = Backdrop(s.backdrop, palette).map { backdrop in
+                if c.isFlat { needsWindow = true }
+                return c.backdrop(backdrop, bounds, radii)
+            } ?? false
             if !blurred, backdrop != .null { surface(backdrop, c, bounds, radii) }
         }
         if let ink, let mask = s.mask.fields, let id = stencil {
@@ -1103,6 +1133,7 @@ final class Painter {
         if let look {
             finishGlass = glassFill(e, look, c, resting, bounds, radii, shown, ink, gradient: gradient)
         } else if let wallpaper {
+            if c.isFlat, wallpaper.pattern?.blends == true { needsWindow = true }
             paint(wallpaper, e, c, bounds, radii)
         } else if let shimmer {
             spoil()
@@ -1332,6 +1363,7 @@ final class Painter {
                     dot.fill(rect, Radii(Double(min(size.width, size.height)) / 2), spark.ink)
                     continue
                 }
+                if c.isFlat, blend != nil { needsWindow = true }
                 let ink = spark.ink.opaque(1), tint = particles.tinted[cell] ? ink : nil
                 func paint(_ canvas: Canvas) {
                     var rotated = canvas
