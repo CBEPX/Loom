@@ -1,0 +1,10 @@
+state spin = 0
+Scene3D(camera: .perspective(position: [0, 20, 40], target: [0, 0, 0])) {
+    for g in range(100) key g {
+        Group {
+            for n in range(20) key n {
+                Mesh(.box).position([n, 0, 0]).rotation([0, spin * 3 + n * 5, 0]).scale(0.5 + n * 0.05).visible((n + spin) % 7 != 0)
+            }
+        }.position([(g % 10) * 3, floor(g / 10), 0]).rotation([0, spin + g * 7, g]).visible((g + spin) % 11 != 0)
+    }
+}.frame(height: 300)

@@ -152,3 +152,4 @@ package.targets = package.targets.filter { portableTargets.contains($0.name) || 
     package.targets.append(.systemLibrary(name: "LoomZlib"))
     #endif
 }
+package.targets.append(.executableTarget(name: "scenehash", dependencies: ["Loom3D", "LoomCompiler", "LoomCore"], exclude: ["Scenes"]))

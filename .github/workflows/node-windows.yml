@@ -1,0 +1,72 @@
+name: Scene nodes on Windows
+
+on:
+  push:
+    branches: [node-storage-windows]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Tests, ${{ matrix.code }} code
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [new, old]
+    defaults:
+      run:
+        shell: bash
+    env:
+      MSYS2_ARG_CONV_EXCL: "/STACK:"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: compnerd/gha-setup-swift@main
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - if: matrix.code == 'old'
+        run: git fetch --depth 1 origin fac66973d0f4a7ea27b1fb037cb4979cca4af8a2 && git checkout FETCH_HEAD -- Sources/Loom3D/Portable/Scene.swift
+      - run: swift build --build-tests -Xlinker /STACK:8388608 || swift build --build-tests -Xlinker /STACK:8388608
+      - run: swift test --skip-build -Xlinker /STACK:8388608 --filter Loom3DPortableTests
+      - if: always()
+        run: swift test --skip-build -Xlinker /STACK:8388608 --filter Loom3DPhysicsTests
+
+  same:
+    name: Same output, old and new code
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      MSYS2_ARG_CONV_EXCL: "/STACK:"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: compnerd/gha-setup-swift@main
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - name: Build and run both
+        run: |
+          run() {
+            swift build -c release --product scenehash -Xlinker /STACK:8388608 || swift build -c release --product scenehash -Xlinker /STACK:8388608
+            exe="$(swift build -c release --show-bin-path)/scenehash.exe"
+            scenes=Sources/scenehash/Scenes
+            games=Tests/Fixtures/demos/games
+            {
+              "$exe" $scenes/tree.loom 120 spin=1
+              "$exe" $scenes/tree.loom 60 spin=1 spin
+              "$exe" $scenes/fall.loom 240 spin=1
+              "$exe" $games/mossling.loom 120 seed=1
+              "$exe" $games/pebblemill.loom 120 aim=1
+            } | tee "$1.txt"
+            test "$(grep -c SCENEHASH "$1.txt")" = 5
+          }
+          run new
+          git fetch --depth 1 origin fac66973d0f4a7ea27b1fb037cb4979cca4af8a2
+          git checkout FETCH_HEAD -- Sources/Loom3D/Portable/Scene.swift
+          run old
+          diff old.txt new.txt && echo SAME OUTPUT

@@ -1,0 +1,7 @@
+state spin = 0
+Scene3D(camera: .perspective(position: [0, 8, 12], target: [0, 0, 0])) {
+    Mesh(.box).size([30, 1, 30]).position([0, -0.5, 0]).body3d(.static)
+    for n in range(200) key n {
+        Mesh(.box).size([0.6, 0.6, 0.6]).position([(n % 5) * 0.8, 1 + floor(n / 25), (floor(n / 5) % 5) * 0.8]).body3d(.dynamic)
+    }
+}.frame(height: 300)
