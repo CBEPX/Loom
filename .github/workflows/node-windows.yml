@@ -28,7 +28,7 @@ jobs:
           swift-version: swift-6.2.3-release
           swift-build: 6.2.3-RELEASE
       - if: matrix.code == 'old'
-        run: git fetch --depth 1 origin fac66973d0f4a7ea27b1fb037cb4979cca4af8a2 && git checkout FETCH_HEAD -- Sources/Loom3D/Portable/Scene.swift
+        run: git fetch --depth 1 origin 2ef072e4571c43ac534e830a61e788ffadf31fa2 && git checkout FETCH_HEAD -- Sources/Loom3D/Portable/Scene.swift
       - run: swift build --build-tests -Xlinker /STACK:8388608 || swift build --build-tests -Xlinker /STACK:8388608
       - run: swift test --skip-build -Xlinker /STACK:8388608 --filter Loom3DPortableTests
       - if: always()
@@ -66,7 +66,7 @@ jobs:
             test "$(grep -c SCENEHASH "$1.txt")" = 5
           }
           run new
-          git fetch --depth 1 origin fac66973d0f4a7ea27b1fb037cb4979cca4af8a2
+          git fetch --depth 1 origin 2ef072e4571c43ac534e830a61e788ffadf31fa2
           git checkout FETCH_HEAD -- Sources/Loom3D/Portable/Scene.swift
           run old
           diff old.txt new.txt && echo SAME OUTPUT
