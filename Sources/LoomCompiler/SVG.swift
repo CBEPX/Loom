@@ -9,6 +9,11 @@ public struct SVGError: Error, CustomStringConvertible {
 
 public enum LoomSVG {
     public static func compile(_ source: String, limits: VectorLimits = .app) throws -> (vector: LoomVector, warnings: [String]) {
+        var steps = 0
+        return try compile(source, limits: limits, steps: &steps)
+    }
+
+    static func compile(_ source: String, limits: VectorLimits, steps: inout Int) throws -> (vector: LoomVector, warnings: [String]) {
         let bytes = Array(source.utf8)
         guard bytes.count <= limits.maxSourceBytes else { throw SVGError(message: "document is larger than \(limits.maxSourceBytes) bytes") }
         var reader = XMLReader(bytes: bytes, maxElements: limits.maxNodes * 4 + 64, maxDepth: limits.maxDepth + 16, maxBytes: limits.maxSourceBytes)
@@ -16,6 +21,8 @@ public enum LoomSVG {
         guard root.name == "svg" else { throw SVGError(message: "the root element is <\(root.name)>, not <svg>") }
         var builder = SVGBuilder(limits: limits)
         try builder.build(root)
+        try builder.checkSteps()
+        steps += builder.steps + builder.c.points.count
         if let problem = builder.c.validate(limits) { throw SVGError(message: problem) }
         builder.warnAboutMissingSize()
         return (LoomVector(builder.c), builder.warnings)
@@ -513,6 +520,7 @@ struct SVGBuilder {
     var budget: Int
     let visitLimit: Int
     var visitBudget: Int
+    var steps = 0
 
     init(limits: VectorLimits) {
         self.limits = limits
@@ -540,17 +548,19 @@ struct SVGBuilder {
         read(root)
         for message in sheet.warnings { warn(message) }
         try sheet.apply(to: root)
+        steps += sheet.steps + sheet.copied >> 2
     }
 
     mutating func build(_ root: XMLElement) throws {
         collectIds(root)
         try applyStyleSheets(root)
-        if let raw = props(root)[.fontSize], let size = SVGBuilder.resolveFontSize(raw, parent: fontSize) {
+        let own = props(root)
+        if let raw = own[.fontSize], let size = SVGBuilder.resolveFontSize(raw, parent: fontSize) {
             (fontSize, rootFontSize) = (size, size)
         }
         let box = SVGBuilder.numbers(root.attrs[.viewBox] ?? "")
-        let w = rootLength(root, .width)
-        let h = rootLength(root, .height)
+        let w = rootLength(root, own, .width)
+        let h = rootLength(root, own, .height)
         var vb: [Double]
         if box.count == 4, box[2] > 0, box[3] > 0 {
             vb = box
@@ -576,8 +586,8 @@ struct SVGBuilder {
         warn("without a viewBox the size is \(Int(width)) x \(Int(height)), and the drawing reaches outside")
     }
 
-    mutating func rootLength(_ root: XMLElement, _ name: SVGName) -> Double? {
-        let styled = props(root)[name].flatMap { SVGBuilder.absoluteLength($0, fontSize: fontSize, rootFontSize: rootFontSize) }
+    func rootLength(_ root: XMLElement, _ own: SVGAttributes, _ name: SVGName) -> Double? {
+        let styled = own[name].flatMap { SVGBuilder.absoluteLength($0, fontSize: fontSize, rootFontSize: rootFontSize) }
         return styled ?? root.attrs[name].flatMap { SVGBuilder.absoluteLength($0, fontSize: fontSize, rootFontSize: rootFontSize) }
     }
 
@@ -586,6 +596,7 @@ struct SVGBuilder {
     }
 
     mutating func props(_ e: XMLElement) -> SVGAttributes {
+        steps += e.attrs.steps
         guard let style = e.attrs[.style], !style.isEmpty else { return e.attrs }
         var out = e.attrs
         var important: Set<String> = []
@@ -1201,7 +1212,13 @@ struct SVGBuilder {
 
     mutating func spendVisit() throws {
         visitBudget -= 1
+        steps += 1
         guard visitBudget >= 0 else { throw SVGError(message: "more than \(visitLimit) expanded elements") }
+        try checkSteps()
+    }
+
+    func checkSteps() throws {
+        guard steps <= CompileWork.limit else { throw SVGError(message: "more than \(CompileWork.limit) steps to read the attributes") }
     }
 
     static let ignoredSilently: Set<String> = ["title", "desc", "metadata", "defs", "linearGradient", "radialGradient", "clipPath", "marker", "symbol", "stop", "style"]
@@ -1582,6 +1599,7 @@ struct SVGBuilder {
         g.userSpace = attr(.gradientUnits) == "userSpaceOnUse"
         let key = paintKey(e, userSpace: g.userSpace)
         if let i = gradientIndex[key] { return i >= 0 ? .gradient(i) : .none }
+        steps += links.reduce(0) { $0 + $1.attrs.steps }
         switch attr(.spreadMethod) {
         case "reflect": g.spread = 1
         case "repeat": g.spread = 2
