@@ -1,6 +1,9 @@
 #if os(Linux) || os(Windows)
 import XCTest
 @testable import LoomDesktop
+#if os(Windows)
+import WinSDK
+#endif
 
 final class ZoneDataTests: XCTestCase {
     private var root = URL(fileURLWithPath: "")
@@ -28,18 +31,32 @@ final class ZoneDataTests: XCTestCase {
         XCTAssertFalse(ProcessInfo.processInfo.environment.keys.contains(where: ZoneData.names))
     }
 
-    #if os(Windows)
-    func testAFolderThatICUCannotFindIsNotUsed() throws {
+    func testAFolderThatICUCannotReadIsNotUsed() throws {
         try XCTSkipIf(ProcessInfo.processInfo.environment.keys.contains(where: ZoneData.names), "the user has set newer data")
-        defer { ZoneData.set(nil) }
-        ZoneData.set("\\")
-        XCTAssertTrue(ZoneData.icuFindsFolder)
-        ZoneData.set(root.appendingPathComponent("missing").path)
-        XCTAssertFalse(ZoneData.icuFindsFolder)
-        ZoneData.set(nil)
+        #if os(Windows)
+        let names = ["a;b", String(repeating: "d", count: 244 - root.path.count)]
+        #else
+        let names = ["a:b"]
+        #endif
+        XCTAssertTrue(try icuFinds("zoneinfo"))
+        for name in names { XCTAssertFalse(try icuFinds(name), name) }
         XCTAssertFalse(ZoneData.icuFindsFolder)
     }
-    #endif
+
+    private func icuFinds(_ name: String) throws -> Bool {
+        let folder = root.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for file in ZoneData.files { try Data([0]).write(to: folder.appendingPathComponent(file)) }
+        #if os(Windows)
+        let variable = Array(ZoneData.variable.utf16) + [0]
+        XCTAssertTrue(SetEnvironmentVariableW(variable, Array(folder.path.utf16) + [0]))
+        defer { XCTAssertTrue(SetEnvironmentVariableW(variable, nil)) }
+        #else
+        ZoneData.set(folder.path)
+        defer { ZoneData.set(nil) }
+        #endif
+        return ZoneData.icuFindsFolder
+    }
 
     #if LOOM_CAPTURE && DEBUG
     func testTheProgramUsesTheFilesUnlessTheUserNamesAFolder() throws {

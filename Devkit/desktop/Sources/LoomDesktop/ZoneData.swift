@@ -16,13 +16,15 @@ enum ZoneData {
         #endif
     }
 
-    static func install() {
+    static func install() { installed }
+
+    private static let installed: Void = {
         guard !ProcessInfo.processInfo.environment.keys.contains(where: names), let program = Bundle.main.executableURL?.resolvingSymlinksInPath(),
               let folder = folder(for: program) ?? sources else { return }
         set(folder.path)
         if icuFindsFolder { _ = TimeZone.timeZoneDataVersion }
         set(nil)
-    }
+    }()
 
     static func folder(for program: URL) -> URL? {
         let folder = program.deletingLastPathComponent().appendingPathComponent("zoneinfo")
@@ -40,10 +42,11 @@ enum ZoneData {
     static var icuFindsFolder: Bool {
         #if os(Windows)
         var nameInCodePage = [CHAR](repeating: 0, count: 32_768)
-        _ = GetEnvironmentVariableA(variable, &nameInCodePage, DWORD(nameInCodePage.count))
-        return GetFileAttributesA(nameInCodePage) != DWORD.max
+        let count = Int(GetEnvironmentVariableA(variable, &nameInCodePage, DWORD(nameInCodePage.count)))
+        let folder = Array(nameInCodePage.prefix(count))
+        return !folder.isEmpty && !folder.contains(0x3B) && files.allSatisfy { GetFileAttributesA(folder + Array("\\\($0)".utf8CString)) != DWORD.max }
         #else
-        true
+        ProcessInfo.processInfo.environment[variable]?.contains(":") == false
         #endif
     }
 
